@@ -45,13 +45,13 @@ def _future(days):
     return idx, hs
 
 
-def _marine_forecast(days=3):
+def _marine_forecast(days=3, lat=None, lon=None):
     idx, hs = _future(days)
     return pd.DataFrame({"f_hs": hs, "f_tm": 10 + np.sin(np.arange(len(idx)) / 20), "f_wavedir": 190.0,
                          "f_swh": 0.85 * hs, "f_swp": 11.0, "f_sea_level": 0.4 * np.sin(np.arange(len(idx)) / 2)}, index=idx)
 
 
-def _wind_forecast(days=3):
+def _wind_forecast(days=3, lat=None, lon=None):
     idx, _ = _future(days)
     return pd.DataFrame({"f_wind": 3.5, "f_winddir": 200.0, "f_gust": 5.0}, index=idx)
 
@@ -69,7 +69,7 @@ print("6. live forecast  ", res["meta"]["mode"], len(res["df"]), "rows")
 print("   summary:", live.summary_text(res["df"], "beginner", res["meta"]))
 res2 = live.predict(openmeteo.marine_forecast().join(openmeteo.wind_forecast()), "stale")
 print("7. stale fallback ", res2.filter(like="level_").max().to_dict())
-openmeteo.marine_forecast = lambda days=3: (_ for _ in ()).throw(RuntimeError("simulated outage"))
+openmeteo.marine_forecast = lambda days=3, **kw: (_ for _ in ()).throw(RuntimeError("simulated outage"))
 print("8. simulated outage ->", live.run()["meta"]["mode"])
 print("\nSMOKE TEST PASSED (synthetic data: ignore the metrics above).")
 shutil.rmtree(TMP.parent, ignore_errors=True)

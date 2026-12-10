@@ -68,14 +68,14 @@ def wind_history(start, end):
     return _frame(js, WIND_RENAME)
 
 
-def marine_forecast(days=3):
-    js = _get(MARINE_URL, dict(latitude=LAT, longitude=LON, forecast_days=days, timezone="UTC",
+def marine_forecast(days=3, lat=LAT, lon=LON):
+    js = _get(MARINE_URL, dict(latitude=lat, longitude=lon, forecast_days=days, timezone="UTC",
                                hourly=",".join(MARINE_VARS + ["sea_level_height_msl"])), use_cache=False)
     return _frame(js, MARINE_RENAME)
 
 
-def wind_forecast(days=3):
-    js = _get(FORECAST_URL, dict(latitude=LAT, longitude=LON, forecast_days=days, timezone="UTC",
+def wind_forecast(days=3, lat=LAT, lon=LON):
+    js = _get(FORECAST_URL, dict(latitude=lat, longitude=lon, forecast_days=days, timezone="UTC",
                                  hourly=",".join(WIND_VARS), wind_speed_unit="ms"), use_cache=False)
     return _frame(js, WIND_RENAME)
 
