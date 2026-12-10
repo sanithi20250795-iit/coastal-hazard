@@ -11,7 +11,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from config import FORECAST_DAYS, LEVEL_NAMES, LOCAL_TZ, LOG, MODELS, SHOW_HOURS, SKILLS, STALE_AFTER_H
+from config import FORECAST_DAYS, LEVEL_NAMES, LOCAL_TZ, LOG, MODELS, SHOW_HOURS, SKILLS, SPOTS, STALE_AFTER_H
 from src import hazard, openmeteo
 from src.dataset import add_features
 
@@ -24,13 +24,14 @@ FEATURE_TEXT = {
 
 
 # ----------------------------------------------------------------------------- forecast pull / storage
-def _store(df, fetched):
+def _store(df, fetched, spot="Matara"):
     stamp = fetched.strftime("%Y%m%dT%H%M%SZ")
-    df.to_parquet(LOG / f"forecast_{stamp}.parquet")
+    df.to_parquet(LOG / f"forecast_{spot.lower()}_{stamp}.parquet")
     try:                                                   # convenience log; the parquet files are the archive
         con = sqlite3.connect(LOG / "forecast_log.db")
         x = df.copy()
         x["fetched_at"] = fetched.isoformat()
+        x["spot"] = spot
         x.index.name = "valid_time"
         x.to_sql("forecast", con, if_exists="append")
         con.close()
@@ -38,23 +39,25 @@ def _store(df, fetched):
         pass
 
 
-def _latest_stored():
-    files = sorted(LOG.glob("forecast_*.parquet"))
+def _latest_stored(spot="Matara"):
+    files = sorted(LOG.glob(f"forecast_{spot.lower()}_*.parquet"))
     if not files:
         return None
     f = files[-1]
-    fetched = pd.to_datetime(f.stem.split("_")[1], format="%Y%m%dT%H%M%SZ", utc=True)
+    fetched = pd.to_datetime(f.stem.split("_")[-1], format="%Y%m%dT%H%M%SZ", utc=True)
     return pd.read_parquet(f), fetched
 
 
-def get_forecast():
+def get_forecast(spot="Matara"):
     now = pd.Timestamp.now(tz="UTC")
+    lat, lon = SPOTS[spot]["lat"], SPOTS[spot]["lon"]
     try:
-        df = openmeteo.marine_forecast(FORECAST_DAYS).join(openmeteo.wind_forecast(FORECAST_DAYS), how="left")
-        _store(df, now)
+        df = openmeteo.marine_forecast(FORECAST_DAYS, lat=lat, lon=lon).join(
+            openmeteo.wind_forecast(FORECAST_DAYS, lat=lat, lon=lon), how="left")
+        _store(df, now, spot)
         return df, now, "live", None
     except Exception as exc:
-        stored = _latest_stored()
+        stored = _latest_stored(spot)
         if stored is None:
             raise RuntimeError(f"Forecast source unavailable and nothing is stored yet: {exc}")
         df, fetched = stored
@@ -96,11 +99,10 @@ def predict(df, mode):
             X[f"{tgt}_corr"] = X[b["raw_col"]] + resid
     stage2 = joblib.load(MODELS / "stage2.joblib") if mode != "stale" else {}
     out = pd.DataFrame(index=X.index)
-    for c in ("f_hs", "hs_corr", "f_tm", "tm_corr", "f_wind", "wind_corr", "tide_h", "f_wavedir"):
+    for c in ("f_hs", "hs_corr", "f_tm", "tm_corr", "f_wind", "wind_corr", "tide_h", "tide_rate", "f_wavedir", "f_winddir"):
         if c in X:
             out[c] = X[c]
     for skill in SKILLS:
-        rule = np.nan_to_num(hazard.hazard_level(X["hs_corr"], X["tm_corr"], skill, thr), nan=0).astype(int)
         out[f"rawrule_{skill}"] = np.nan_to_num(hazard.hazard_level(X["f_hs"], X["f_tm"], skill, thr), nan=0).astype(int)
         if mode == "stale":
             out[f"level_{skill}"] = out[f"rawrule_{skill}"]
@@ -113,8 +115,13 @@ def predict(df, mode):
         full = np.zeros((len(Xf), 3))
         for i, c in enumerate(b["model"].classes_):
             full[:, int(c)] = proba[:, i]
-        pred_idx = proba.argmax(1)
-        out[f"level_{skill}"] = np.array(b["model"].classes_)[pred_idx].astype(int)
+        # decision cut-offs tuned in train_stage2 to favour recall (a missed dangerous hour is worse than a false alarm)
+        tau = b.get("tau", {"high": 1.01 if b["merged"] else 0.5, "mod": 0.5})
+        level = np.where(full[:, 2] >= tau["high"], 2, np.where(full[:, 1] + full[:, 2] >= tau["mod"], 1, 0))
+        if b["merged"]:
+            level = np.minimum(level, 1)
+        pred_idx = np.clip(np.searchsorted(b["model"].classes_, level), 0, len(b["model"].classes_) - 1)
+        out[f"level_{skill}"] = level.astype(int)
         out[f"p_high_{skill}"] = full[:, 2] if not b["merged"] else full[:, 1]
         out[f"drivers_{skill}"] = _top_drivers(b["model"], Xf, b["features"], pred_idx)
     now = pd.Timestamp.now(tz="UTC").floor("h").tz_localize(None)
@@ -123,11 +130,11 @@ def predict(df, mode):
     return out
 
 
-def run():
-    df, fetched, mode, error = get_forecast()
+def run(spot="Matara"):
+    df, fetched, mode, error = get_forecast(spot)
     out = predict(df, mode)
     age_h = (pd.Timestamp.now(tz="UTC") - fetched).total_seconds() / 3600
-    meta = {"mode": mode, "fetched_at_utc": fetched.isoformat(), "age_hours": round(age_h, 1), "error": error,
+    meta = {"spot": spot, "validated": SPOTS[spot]["validated"], "mode": mode, "fetched_at_utc": fetched.isoformat(), "age_hours": round(age_h, 1), "error": error,
             "validated_site": "Matara only", "note": "Typical local bias correction, not a guarantee. "
             "Hazard levels are a proxy for risk built from measured wave conditions."}
     return {"meta": meta, "df": out}
@@ -148,12 +155,17 @@ def safest_window(df, skill, hours=3):
 def summary_text(df, skill, meta):
     lvl = df[f"level_{skill}"]
     top = int(lvl.max())
-    hrs = df.loc[lvl == top, "time_local"]
     if top == 0:
         head = f"LOW risk for {skill}s throughout the next {len(df)} hours."
     else:
-        head = (f"{LEVEL_NAMES[top]} risk for {skill}s between {hrs.iloc[0]:%H:%M} and "
-                f"{(hrs.iloc[-1] + pd.Timedelta(hours=1)):%H:%M} ({hrs.iloc[0]:%a %d %b}).")
+        is_top = (lvl == top).to_numpy()
+        start = int(np.argmax(is_top))                       # first hour at the top level
+        end = start
+        while end + 1 < len(is_top) and is_top[end + 1]:     # end of that unbroken run
+            end += 1
+        t0, t1 = df["time_local"].iloc[start], df["time_local"].iloc[end] + pd.Timedelta(hours=1)
+        more = " (and again later)" if is_top[end + 1:].any() else ""
+        head = f"{LEVEL_NAMES[top]} risk for {skill}s between {t0:%H:%M} and {t1:%H:%M} ({t0:%a %d %b}){more}."
     w = safest_window(df, skill)
     tail = f" Safest 3-hour window: {w[0]:%a %H:%M} to {(w[1] + pd.Timedelta(hours=1)):%H:%M}." if w else ""
     warn = " Uncorrected forecast: data is old." if meta["mode"] == "stale" else ""

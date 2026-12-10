@@ -17,8 +17,9 @@ def health():
 
 
 @app.get("/forecast")
-def forecast(skill: str = Query("beginner", pattern="^(beginner|intermediate|advanced)$")):
+def forecast(skill: str = Query("beginner", pattern="^(beginner|intermediate|advanced)$"),
+             spot: str = Query("Matara", pattern="^(Matara|Weligama|Midigama|Hikkaduwa)$")):
     try:
-        return live.to_json(live.run(), skill)
+        return live.to_json(live.run(spot), skill)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
