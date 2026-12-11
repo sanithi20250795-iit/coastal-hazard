@@ -38,6 +38,23 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def quality_flags(df: pd.DataFrame) -> pd.Series:
+    """One quality flag per hourly row (Section 5.2, step 5). Gaps are never filled."""
+    return pd.Series(np.select(
+        [df["obs_hs"].isna(), df["f_hs"].isna(), df["obs_wind10"].isna() if "obs_wind10" in df else True],
+        ["no_wave_obs", "no_model", "no_wind_obs"], default="ok"), index=df.index, name="quality")
+
+
+def extremes_report(df: pd.DataFrame, n_sd: float = 3.0) -> pd.DataFrame:
+    """Section 5.2, step 7: list the hours the original authors' 3-SD filter would have removed.
+    They may be real storm swell, so we keep them and report them instead."""
+    hs = df["obs_hs"].dropna()
+    cut = hs.mean() + n_sd * hs.std()
+    ex = df.loc[df["obs_hs"] > cut, ["obs_hs", "obs_tz", "f_hs"]].copy()
+    ex.attrs["cut"] = float(cut)
+    return ex
+
+
 def build_training_table() -> pd.DataFrame:
     waves = matara.load_buoy2()
     wind = matara.load_wind()
@@ -46,6 +63,7 @@ def build_training_table() -> pd.DataFrame:
     model = openmeteo.marine_history(start, end).join(openmeteo.wind_history(start, end), how="outer")
     df = obs.join(model, how="left")
     df = add_features(df)
+    df["quality"] = quality_flags(df)
     df.to_parquet(TRAIN_PATH)
     return df
 
@@ -61,6 +79,12 @@ if __name__ == "__main__":
     print("Saved", TRAIN_PATH, df.shape)
     print("Rows with measured Hs and model Hs :", int(df[["obs_hs", "f_hs"]].notna().all(axis=1).sum()))
     print("Rows with measured wind and model wind:", int(df[["obs_wind10", "f_wind"]].notna().all(axis=1).sum()))
+    print("Quality flags (every row is flagged, gaps are not filled):")
+    print(df["quality"].value_counts().to_string())
+    ex = extremes_report(df)
+    ex.to_csv(PROC / "extremes.csv")
+    print(f"Extremes: {len(ex)} hours above mean + 3 SD (Hs > {ex.attrs['cut']:.2f} m), kept in the data and saved to "
+          f"{PROC / 'extremes.csv'}. Check whether they are real storm swell. Largest Hs = {df['obs_hs'].max():.2f} m.")
     d = df[["obs_hs", "f_hs"]].dropna()
     err = d["f_hs"] - d["obs_hs"]
     print(f"Raw model Hs vs buoy: r={d.corr().iloc[0,1]:.3f}  bias={err.mean():+.2f} m  "

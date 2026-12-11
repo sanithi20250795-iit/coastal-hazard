@@ -86,7 +86,7 @@ def _top_drivers(model, Xf, feats, pred_idx, k=3):
     return out
 
 
-def predict(df, mode):
+def predict(df, mode, future_only=True):
     thr = hazard.load_thresholds()
     X = add_features(df.copy())
     if mode == "stale":
@@ -124,8 +124,9 @@ def predict(df, mode):
         out[f"level_{skill}"] = level.astype(int)
         out[f"p_high_{skill}"] = full[:, 2] if not b["merged"] else full[:, 1]
         out[f"drivers_{skill}"] = _top_drivers(b["model"], Xf, b["features"], pred_idx)
-    now = pd.Timestamp.now(tz="UTC").floor("h").tz_localize(None)
-    out = out[out.index >= now].head(SHOW_HOURS).copy()
+    if future_only:                       # dashboard: next SHOW_HOURS hours only; incident_check passes False
+        now = pd.Timestamp.now(tz="UTC").floor("h").tz_localize(None)
+        out = out[out.index >= now].head(SHOW_HOURS).copy()
     out["time_local"] = out.index.tz_localize("UTC").tz_convert(LOCAL_TZ)
     return out
 
